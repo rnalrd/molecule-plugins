@@ -1,0 +1,73 @@
+---
+- name: Create
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  no_log: "{{ molecule_no_log }}"
+  tasks:
+    - name: Set async_dir for HOME env
+      ansible.builtin.set_fact:
+        ansible_async_dir: "{{ lookup('env', 'HOME') }}/.ansible_async/"
+      when: lookup('env', 'HOME') is truthy
+
+    - name: Create Incus container(s)
+      community.general.lxd_container:
+        name: "{{ item.name }}"
+        state: started
+        source:
+          type: "{{ item.source.type | default('image') }}"
+          mode: "{{ item.source.mode | default('pull') }}"
+          server: "{{ item.source.server | default('https://images.linuxcontainers.org') }}"
+          protocol: "{{ item.source.protocol | default('simplestreams') }}"
+          alias: "{{ item.source.alias | default('ubuntu/noble/amd64') }}"
+          architecture: "{{ item.source.architecture | default('x86_64') }}"
+        url: "{{ item.url | default('unix:/var/lib/incus/unix.socket') }}"
+        cert_file: "{{ item.cert_file | default(omit) }}"
+        key_file: "{{ item.key_file | default(omit) }}"
+        config: "{{ item.config | default(omit) }}"
+        devices: "{{ item.devices | default(omit) }}"
+        profiles: "{{ item.profiles | default(['default']) }}"
+        wait_for_ipv4_addresses: true
+        timeout: 600
+      register: server
+      with_items: "{{ molecule_yml.platforms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: false
+      async: 7200
+      poll: 0
+
+    - name: Wait for instance(s) creation to complete
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      register: incus_jobs
+      until: incus_jobs is finished
+      retries: 300
+      with_items: "{{ server.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Populate instance config dict
+      ansible.builtin.set_fact:
+        instance_conf_dict: {
+          'instance': "{{ item.item.name }}",
+          'address': "{{ item.incus_ipv4_addresses[0] | default('') }}",
+          'user': "{{ item.item.user | default('root') }}",
+          'port': "{{ item.item.port | default('22') }}",
+          'identity_file': "{{ item.item.identity_file | default(omit) }}",
+        }
+      with_items: "{{ incus_jobs.results }}"
+      register: instance_config_dict
+      when: server.changed | bool
+
+    - name: Convert instance config dict to a list
+      ansible.builtin.set_fact:
+        instance_conf: "{{ instance_config_dict.results | map(attribute='ansible_facts.instance_conf_dict') | list }}"
+      when: server.changed | bool
+
+    - name: Dump instance config
+      ansible.builtin.copy:
+        content: "{{ instance_conf | to_json | from_json | to_yaml }}"
+        dest: "{{ molecule_instance_config }}"
+        mode: 0600
+      when: server.changed | bool
